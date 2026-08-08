@@ -1,0 +1,12 @@
+[project]
+name = "mitm-guardian"
+version = "0.1.0"
+description = "Prototype: agentic security monitor for mitm-proxy traffic, run in isolation"
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=0.69.0",
+    "python-dotenv>=1.0.1",
+]
+
+[tool.uv]
+package = false
