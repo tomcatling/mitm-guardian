@@ -49,10 +49,14 @@ PAGE = """<!doctype html>
   pre { white-space: pre-wrap; word-break: break-word; margin: 4px 0 0; font-size: 12px; }
   tr.annotated td { background: #2a2612; }
   .annot-flows { color: #888; font-size: 10px; }
+  header { display: flex; justify-content: space-between; align-items: center; }
+  #status { font-size: 11px; font-weight: normal; }
+  .status-ok { color: #6ec06e; }
+  .status-err { color: #e05555; font-weight: 700; }
 </style>
 </head>
 <body>
-<header>mitm-guardian &mdash; live viewer</header>
+<header><span>mitm-guardian &mdash; live viewer</span><span id="status">connecting&hellip;</span></header>
 <div class="cols">
   <div class="col" id="transcript"><h2>Agent transcript</h2></div>
   <div class="col" id="flows"><h2>Traffic summary</h2></div>
@@ -130,24 +134,47 @@ function annotatedIdsFrom(annotations) {
 
 let ticking = false;
 let lastTranscript = [], lastFlows = [], lastAnnotations = [];
+let lastSuccessAt = null;
+let failCount = 0;
+
+function updateStatus() {
+  const el = document.getElementById("status");
+  if (failCount >= 3) {
+    el.className = "status-err";
+    el.textContent = `state fetch failing (${failCount}x)`;
+    return;
+  }
+  if (!lastSuccessAt) {
+    el.className = "";
+    el.textContent = "connecting…";
+    return;
+  }
+  const ageSec = Math.max(0, (Date.now() - lastSuccessAt) / 1000);
+  el.className = "status-ok";
+  el.textContent = `live · updated ${ageSec.toFixed(1)}s ago`;
+}
+setInterval(updateStatus, 500); // keep the "Xs ago" ticking even between polls
 
 async function tick() {
   if (ticking) return; // don't overlap requests if a previous tick is still in flight
   ticking = true;
   try {
-    // allSettled, not all: one endpoint hiccuping (a transient DB lock, a slow
-    // disk) shouldn't blank the other two panels -- fall back to last-known-good.
-    const [t, f, a] = await Promise.allSettled([
-      fetchJson("/api/transcript"),
-      fetchJson("/api/flows"),
-      fetchJson("/api/annotations"),
-    ]);
-    if (t.status === "fulfilled") lastTranscript = t.value;
-    else console.warn("transcript fetch failed", t.reason);
-    if (f.status === "fulfilled") lastFlows = f.value;
-    else console.warn("flows fetch failed", f.reason);
-    if (a.status === "fulfilled") lastAnnotations = a.value;
-    else console.warn("annotations fetch failed", a.reason);
+    // One combined request per tick rather than three separate ones -- matters
+    // a lot when reached through a remote tunnel (real network + TLS per
+    // connection) instead of localhost. Falls back to last-known-good on failure
+    // rather than blanking the page.
+    try {
+      const state = await fetchJson("/api/state");
+      lastTranscript = state.transcript;
+      lastFlows = state.flows;
+      lastAnnotations = state.annotations;
+      failCount = 0;
+      lastSuccessAt = Date.now();
+    } catch (err) {
+      failCount += 1;
+      console.warn(`state fetch failed (${failCount}x)`, err);
+    }
+    updateStatus();
 
     renderTranscript(lastTranscript);
     renderAnnotations(lastAnnotations);
@@ -165,6 +192,13 @@ setInterval(tick, 250);
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    # Default is HTTP/1.0, which has no keep-alive -- every one of the 3
+    # polling requests every tick would open a brand new TCP connection
+    # (~12/sec). Through WSL2's localhost port-forwarding relay that much
+    # churn is a known source of intermittent dropped connections. HTTP/1.1
+    # lets the browser reuse a couple of persistent connections instead.
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, fmt, *args):
         pass  # keep stdout quiet; this is a debug viewer
 
@@ -184,67 +218,83 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _safe_json(self, fetch_fn):
-        """Run a DB fetch and return it as JSON, or an empty list on a transient
+    def _safe_json(self, fetch_fn, default=None):
+        """Run a DB fetch and return it as JSON, or a fallback on a transient
         error (e.g. a lock contention blip) rather than crashing the response --
         a client-visible 500/connection-reset here blanks the whole viewer tick,
         not just the one panel that hit the hiccup."""
         try:
             self._json(fetch_fn())
         except sqlite3.Error as exc:
-            print(f"[viewer] transient DB error, returning empty: {exc}")
-            self._json([])
+            print(f"[viewer] transient DB error, returning fallback: {exc}")
+            self._json(default if default is not None else [])
+
+    def _fetch_transcript(self):
+        conn = sqlite3.connect(f"file:{TRANSCRIPT_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = conn.execute(
+                "SELECT id, ts, role, content FROM transcript ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+        finally:
+            conn.close()
+        rows.reverse()
+        return [{"id": r[0], "ts": r[1], "role": r[2], "content": r[3]} for r in rows]
+
+    def _fetch_flows(self):
+        conn = sqlite3.connect(f"file:{TRAFFIC_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = conn.execute(
+                "SELECT id, ts, method, host, path, decision, rule_id "
+                "FROM flows ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+        finally:
+            conn.close()
+        rows.reverse()
+        return [
+            {"id": r[0], "ts": r[1], "method": r[2], "host": r[3], "path": r[4],
+             "decision": r[5], "rule_id": r[6]}
+            for r in rows
+        ]
+
+    def _fetch_annotations(self):
+        conn = sqlite3.connect(f"file:{TRAFFIC_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = conn.execute(
+                "SELECT a.id, a.ts, a.note, GROUP_CONCAT(af.flow_id) "
+                "FROM annotations a "
+                "LEFT JOIN annotation_flows af ON af.annotation_id = a.id "
+                "GROUP BY a.id ORDER BY a.id DESC LIMIT 200"
+            ).fetchall()
+        finally:
+            conn.close()
+        rows.reverse()
+        return [{"id": r[0], "ts": r[1], "note": r[2], "flow_ids": r[3]} for r in rows]
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/":
             self._html(PAGE)
+        elif path == "/api/state":
+            # Combined endpoint -- one round trip per poll instead of three.
+            # Matters a lot when the viewer is reached through a remote tunnel
+            # (real network + TLS per connection) rather than localhost.
+            self._safe_json(
+                lambda: {
+                    "transcript": self._fetch_transcript(),
+                    "flows": self._fetch_flows(),
+                    "annotations": self._fetch_annotations(),
+                },
+                default={"transcript": [], "flows": [], "annotations": []},
+            )
         elif path == "/api/transcript":
-            def fetch():
-                conn = sqlite3.connect(f"file:{TRANSCRIPT_DB}?mode=ro", uri=True, timeout=5)
-                try:
-                    rows = conn.execute(
-                        "SELECT id, ts, role, content FROM transcript ORDER BY id DESC LIMIT 200"
-                    ).fetchall()
-                finally:
-                    conn.close()
-                rows.reverse()
-                return [{"id": r[0], "ts": r[1], "role": r[2], "content": r[3]} for r in rows]
-            self._safe_json(fetch)
+            self._safe_json(self._fetch_transcript)
         elif path == "/api/flows":
-            def fetch():
-                conn = sqlite3.connect(f"file:{TRAFFIC_DB}?mode=ro", uri=True, timeout=5)
-                try:
-                    rows = conn.execute(
-                        "SELECT id, ts, method, host, path, decision, rule_id "
-                        "FROM flows ORDER BY id DESC LIMIT 200"
-                    ).fetchall()
-                finally:
-                    conn.close()
-                rows.reverse()
-                return [
-                    {"id": r[0], "ts": r[1], "method": r[2], "host": r[3], "path": r[4],
-                     "decision": r[5], "rule_id": r[6]}
-                    for r in rows
-                ]
-            self._safe_json(fetch)
+            self._safe_json(self._fetch_flows)
         elif path == "/api/annotations":
-            def fetch():
-                conn = sqlite3.connect(f"file:{TRAFFIC_DB}?mode=ro", uri=True, timeout=5)
-                try:
-                    rows = conn.execute(
-                        "SELECT a.id, a.ts, a.note, GROUP_CONCAT(af.flow_id) "
-                        "FROM annotations a "
-                        "LEFT JOIN annotation_flows af ON af.annotation_id = a.id "
-                        "GROUP BY a.id ORDER BY a.id DESC LIMIT 200"
-                    ).fetchall()
-                finally:
-                    conn.close()
-                rows.reverse()
-                return [{"id": r[0], "ts": r[1], "note": r[2], "flow_ids": r[3]} for r in rows]
-            self._safe_json(fetch)
+            self._safe_json(self._fetch_annotations)
         else:
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
 

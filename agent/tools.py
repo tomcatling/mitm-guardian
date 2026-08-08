@@ -180,12 +180,10 @@ def query_db(traffic_db: str, sql: str, full_output: bool = False) -> str:
         return full_json
 
     preview = json.dumps(rows[:PREVIEW_ROW_COUNT], default=str)
+    shown = min(PREVIEW_ROW_COUNT, len(rows))
     return (
-        f"Query returned {len(rows)} rows ({len(full_json)} characters) -- that's large enough "
-        "that it's probably not worth reading in full. Showing the first "
-        f"{min(PREVIEW_ROW_COUNT, len(rows))} rows below; consider narrowing the query (add a "
-        "WHERE clause, a smaller LIMIT, or select fewer columns) instead. If you genuinely need "
-        f"everything, re-run with full_output=true.\n\n{preview}"
+        f"[{len(rows)} rows, {len(full_json)} chars -- showing first {shown}. "
+        f"Narrow the query or pass full_output=true.]\n\n{preview}"
     )
 
 
